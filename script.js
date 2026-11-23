@@ -2648,6 +2648,11 @@ const priorityOrder = {
     low: 2
 };
 
+// Todo 이름을 자연스러운 숫자 순서로 비교한다. (예: 41 -> 42, 2 -> 10)
+const todoNameCollator = new Intl.Collator("ko", {
+    numeric: true,
+    sensitivity: "base"
+});
 
 function getPriorityEmoji(
     priority
@@ -2706,8 +2711,18 @@ function sortTodos(todos) {
                 "99:99";
 
 
-            return deadlineA.localeCompare(
+            const deadlineComparison = deadlineA.localeCompare(
                 deadlineB
+            );
+
+            if (deadlineComparison !== 0) {
+                return deadlineComparison;
+            }
+
+            // 우선순위와 마감시간이 같으면 이름을 숫자 인식 방식으로 정렬한다.
+            return todoNameCollator.compare(
+                String(a.text || ""),
+                String(b.text || "")
             );
 
         }
@@ -4982,6 +4997,8 @@ function editMemo(memo) {
     memoContent.innerHTML =
         memo.content || "";
 
+    // 편집기를 열 때 기본 글씨 크기 표시를 16px로 맞춘다.
+    memoFontSize.value = "16";
 
     memoEditor.style.display =
         "block";
@@ -5006,6 +5023,8 @@ if (newMemoButton) {
             memoContent.innerHTML =
                 "";
 
+            // 새 메모를 작성할 때 글씨 크기 도구도 기본 16px로 초기화한다.
+            memoFontSize.value = "16";
 
             memoEditor.style.display =
                 "block";
