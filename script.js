@@ -1,27 +1,28 @@
-import { initializeApp } from "https://www.gstatic.com/firebasejs/12.8.0/firebase-app.js";
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
 import {
     getAuth,
     GoogleAuthProvider,
     onAuthStateChanged,
     setPersistence,
+    indexedDBLocalPersistence,
     browserLocalPersistence,
     browserSessionPersistence,
     inMemoryPersistence,
     signInWithPopup,
     signOut
-} from "https://www.gstatic.com/firebasejs/12.8.0/firebase-auth.js";
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
 import {
     getFirestore,
     doc,
     getDoc,
     setDoc,
     serverTimestamp
-} from "https://www.gstatic.com/firebasejs/12.8.0/firebase-firestore.js";
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
 import {
     getMessaging,
     getToken,
     onMessage
-} from "https://www.gstatic.com/firebasejs/12.8.0/firebase-messaging.js";
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-messaging.js";
 
 const firebaseConfig = {
     apiKey: "AIzaSyBF-wTk14lNmZlOKuwrwjZLN3vpVZPyAyM",
@@ -43,22 +44,62 @@ let messaging = null;
 const TODO_ALARM_VAPID_KEY = "BHmtqG5VzPik-yvduK5SXku68vQ2v5XykfsHVbXp3RFdk2GMXRCSM7XG-6DR4-eSlHqJS-ou_VTgGUqHKv8iYqs";
 
 // ------------------------------------------------------------
-// 모바일 브라우저 판별
+// 모바일 / iPadOS 브라우저 판별
 // ------------------------------------------------------------
-// PC에서 정상 동작하는 인증 흐름은 그대로 두고,
-// Android / iPhone / iPad 계열에서는 인증 저장소와
-// 로그인 후 동기화의 실패 처리를 더 보수적으로 한다.
-const isMobileBrowser = /Android|iPhone|iPad|iPod/i.test(
-    navigator.userAgent || ""
+const userAgent = navigator.userAgent || "";
+
+// iPadOS의 데스크톱 웹사이트 요청은 userAgent가 Macintosh로 표시될 수 있다.
+// 터치 포인트가 여러 개인 MacIntel은 iPad로 판별한다.
+const isIPadOS = /iPad/i.test(userAgent) || (
+    navigator.platform === "MacIntel" &&
+    navigator.maxTouchPoints > 1
 );
 
+const isAppleMobileBrowser = /iPhone|iPad|iPod/i.test(userAgent) || isIPadOS;
+const isMobileBrowser = /Android|iPhone|iPad|iPod/i.test(userAgent) || isIPadOS;
+
 // ------------------------------------------------------------
-// 인증 저장소
+// Firebase 인증 저장소
 // ------------------------------------------------------------
-// PC: 기존 local persistence 유지
-// 모바일: 삼성 인터넷 등에서 local persistence가 불안정한 경우를
-// 피하기 위해 local -> session -> memory 순서로 안전하게 내려간다.
+// iPadOS / iOS Safari:
+// 1) IndexedDB 기반 영구 저장을 우선 사용한다.
+// 2) IndexedDB를 사용할 수 없으면 localStorage 기반 영구 저장을 시도한다.
+// 3) 두 영구 저장 방식이 모두 실패하면 SESSION / MEMORY로 조용히 낮추지 않는다.
+//    그렇게 하면 브라우저를 닫거나 오래 방치한 뒤 로그인이 풀릴 수 있기 때문이다.
+//
+// Android 및 PC는 기존 저장 방식과 대체 순서를 유지한다.
 const authPersistenceReady = (async function () {
+    if (isAppleMobileBrowser) {
+        try {
+            await setPersistence(
+                auth,
+                indexedDBLocalPersistence
+            );
+            console.info("iOS/iPadOS Firebase 인증: IndexedDB 영구 저장 사용");
+            return true;
+        } catch (indexedDbError) {
+            console.warn(
+                "iOS/iPadOS IndexedDB 영구 저장 실패. localStorage 영구 저장을 시도합니다.",
+                indexedDbError
+            );
+
+            try {
+                await setPersistence(
+                    auth,
+                    browserLocalPersistence
+                );
+                console.info("iOS/iPadOS Firebase 인증: localStorage 영구 저장 사용");
+                return true;
+            } catch (localStorageError) {
+                console.error(
+                    "iOS/iPadOS에서 영구 로그인 저장소를 사용할 수 없습니다.",
+                    localStorageError
+                );
+                return false;
+            }
+        }
+    }
+
     if (isMobileBrowser) {
         try {
             await setPersistence(
@@ -1025,9 +1066,16 @@ async function handleGoogleLogin() {
     try {
         const persistenceOk = await authPersistenceReady;
 
+        if (!persistenceOk && isAppleMobileBrowser) {
+            setAuthMessage(
+                "이 iPad/iPhone에서 로그인 상태를 저장할 수 없습니다. Safari 일반 모드에서 사이트 데이터 저장을 허용한 뒤 다시 시도해주세요."
+            );
+            return;
+        }
+
         if (!persistenceOk && isMobileBrowser) {
             console.warn(
-                "모바일 인증 persistence 설정에 실패했지만 popup 로그인을 계속 시도합니다."
+                "모바일 persistence 설정에 실패했지만 popup 로그인을 계속 시도합니다."
             );
         }
 
