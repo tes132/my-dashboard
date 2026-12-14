@@ -1,10 +1,11 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
 import {
     getAuth,
+    initializeAuth,
+    browserPopupRedirectResolver,
     GoogleAuthProvider,
     onAuthStateChanged,
     setPersistence,
-    indexedDBLocalPersistence,
     browserLocalPersistence,
     browserSessionPersistence,
     inMemoryPersistence,
@@ -34,10 +35,6 @@ const firebaseConfig = {
 };
 
 const firebaseApp = initializeApp(firebaseConfig);
-const auth = getAuth(firebaseApp);
-const db = getFirestore(firebaseApp);
-const googleProvider = new GoogleAuthProvider();
-let messaging = null;
 
 // Firebase 콘솔의 Project settings > Cloud Messaging > Web Push certificates에서
 // Web Push 인증서의 공개 키(VAPID public key)를 발급받아 이 값에 넣어주세요.
@@ -58,45 +55,60 @@ const isIPadOS = /iPad/i.test(userAgent) || (
 const isAppleMobileBrowser = /iPhone|iPad|iPod/i.test(userAgent) || isIPadOS;
 const isMobileBrowser = /Android|iPhone|iPad|iPod/i.test(userAgent) || isIPadOS;
 
+// Safari에서는 초기화 단계부터 IndexedDB 인증 경로를 사용하지 않는다.
+// 기존 IndexedDB 세션은 최초 1회 다시 로그인해야 할 수 있다.
+const auth = isAppleMobileBrowser
+    ? initializeAuth(firebaseApp, {
+        persistence: browserLocalPersistence,
+        popupRedirectResolver: browserPopupRedirectResolver
+    })
+    : getAuth(firebaseApp);
+const db = getFirestore(firebaseApp);
+const googleProvider = new GoogleAuthProvider();
+let messaging = null;
+
+// 인증 정보나 토큰을 별도로 저장하지 않는다. 진단용 표시만 남긴다.
+const APPLE_AUTH_MARKER = "dashboard.appleAuthPreviouslySignedIn";
+const APPLE_AUTH_BUILD = "Safari 인증 v2";
+function appleLocalStorageAvailable() {
+    try {
+        const key = APPLE_AUTH_MARKER + ".probe";
+        localStorage.setItem(key, "1");
+        const ok = localStorage.getItem(key) === "1";
+        localStorage.removeItem(key);
+        return ok;
+    } catch (error) {
+        console.warn("Safari localStorage 접근 실패:", error);
+        return false;
+    }
+}
+function appleAuthWasSignedIn() {
+    try { return localStorage.getItem(APPLE_AUTH_MARKER) === "1"; }
+    catch (_) { return false; }
+}
+function markAppleAuthSignedIn(signedIn) {
+    if (!isAppleMobileBrowser) return;
+    try {
+        if (signedIn) localStorage.setItem(APPLE_AUTH_MARKER, "1");
+        else localStorage.removeItem(APPLE_AUTH_MARKER);
+    } catch (_) { /* 진단 표시 저장 실패는 인증 결과에 영향을 주지 않는다. */ }
+}
+
 // ------------------------------------------------------------
 // Firebase 인증 저장소
 // ------------------------------------------------------------
-// iPadOS / iOS Safari:
-// 1) IndexedDB 기반 영구 저장을 우선 사용한다.
-// 2) IndexedDB를 사용할 수 없으면 localStorage 기반 영구 저장을 시도한다.
-// 3) 두 영구 저장 방식이 모두 실패하면 SESSION / MEMORY로 조용히 낮추지 않는다.
-//    그렇게 하면 브라우저를 닫거나 오래 방치한 뒤 로그인이 풀릴 수 있기 때문이다.
-//
+// iPadOS / iOS: 초기화에서 localStorage를 지정하고 시작할 때마다
+// 저장소를 다시 지정하지 않는다. 수동 로그인 직전에만 사용 가능 여부 확인.
 // Android 및 PC는 기존 저장 방식과 대체 순서를 유지한다.
 const authPersistenceReady = (async function () {
     if (isAppleMobileBrowser) {
         try {
-            await setPersistence(
-                auth,
-                indexedDBLocalPersistence
-            );
-            console.info("iOS/iPadOS Firebase 인증: IndexedDB 영구 저장 사용");
+            await auth.authStateReady();
+            console.info(APPLE_AUTH_BUILD + ": 초기 인증 상태 확인 완료");
             return true;
-        } catch (indexedDbError) {
-            console.warn(
-                "iOS/iPadOS IndexedDB 영구 저장 실패. localStorage 영구 저장을 시도합니다.",
-                indexedDbError
-            );
-
-            try {
-                await setPersistence(
-                    auth,
-                    browserLocalPersistence
-                );
-                console.info("iOS/iPadOS Firebase 인증: localStorage 영구 저장 사용");
-                return true;
-            } catch (localStorageError) {
-                console.error(
-                    "iOS/iPadOS에서 영구 로그인 저장소를 사용할 수 없습니다.",
-                    localStorageError
-                );
-                return false;
-            }
+        } catch (error) {
+            console.error(APPLE_AUTH_BUILD + ": 초기 인증 확인 실패", error);
+            return false;
         }
     }
 
@@ -1066,11 +1078,19 @@ async function handleGoogleLogin() {
     try {
         const persistenceOk = await authPersistenceReady;
 
-        if (!persistenceOk && isAppleMobileBrowser) {
-            setAuthMessage(
-                "이 iPad/iPhone에서 로그인 상태를 저장할 수 없습니다. Safari 일반 모드에서 사이트 데이터 저장을 허용한 뒤 다시 시도해주세요."
-            );
-            return;
+        if (isAppleMobileBrowser) {
+            if (!persistenceOk || !appleLocalStorageAvailable()) {
+                setAuthMessage(
+                    "Safari 로그인 저장소를 사용할 수 없습니다. 일반 탭에서 다시 접속해주세요. (" + APPLE_AUTH_BUILD + ")"
+                );
+                return;
+            }
+            // 복원된 세션은 다시 옮기지 않고, 수동 로그인할 때만 영구 저장을 지정한다.
+            if (auth.currentUser) {
+                await activateSignedInUser(auth.currentUser);
+                return;
+            }
+            await setPersistence(auth, browserLocalPersistence);
         }
 
         if (!persistenceOk && isMobileBrowser) {
@@ -1141,6 +1161,7 @@ async function handleLogout() {
 
     try {
         await signOut(auth);
+        markAppleAuthSignedIn(false);
         currentFirebaseUser = null;
         activeSyncPromise = null;
         activeSyncUid = null;
@@ -1178,28 +1199,32 @@ async function runUserSyncWithTimeout(user, timeoutMs) {
     );
 }
 
+async function ensureSignedInUserParent(user) {
+    // 로그인한 사용자의 부모 문서를 보장하며 기존 데이터는 유지한다.
+    try {
+        const write = setDoc(doc(db, "users", user.uid), {
+            uid: user.uid,
+            updatedAt: serverTimestamp()
+        }, { merge: true });
+        if (isAppleMobileBrowser) {
+            await withTimeout(write, 3500, "사용자 부모 문서 생성");
+        } else {
+            await write;
+        }
+    } catch (error) {
+        console.error("사용자 부모 문서 생성 실패:", error);
+    }
+}
+
 async function activateSignedInUser(user) {
     if (!user) return;
 
-    // 로그인한 사용자의 부모 문서를 항상 보장한다.
-    // merge:true이므로 기존 데이터는 유지된다.
-    try {
-        await setDoc(
-            doc(db, "users", user.uid),
-            {
-                uid: user.uid,
-                updatedAt: serverTimestamp()
-            },
-            {
-                merge: true
-            }
-        );
-    } catch (error) {
-        console.error(
-            "사용자 부모 문서 생성 실패:",
-            error
-        );
+    // Safari에서는 인증 상태와 Firestore 응답을 분리한다.
+    if (!isAppleMobileBrowser) {
+        await ensureSignedInUserParent(user);
     }
+    if (auth.currentUser?.uid !== user.uid) return;
+    markAppleAuthSignedIn(true);
 
     // 이미 같은 계정이 활성화된 경우에는
     // 위의 부모 문서 보장만 하고 화면 상태를 유지한다.
@@ -1251,6 +1276,10 @@ async function activateSignedInUser(user) {
 
     const syncPromise = (async function () {
         try {
+            if (isAppleMobileBrowser) {
+                await ensureSignedInUserParent(user);
+                if (operationId !== authOperationId || auth.currentUser?.uid !== user.uid) return;
+            }
             const result = await runUserSyncWithTimeout(user, 8000);
 
             if (
@@ -1348,7 +1377,16 @@ onAuthStateChanged(
                 googleLoginButton.disabled = false;
             }
 
-            setAuthMessage("");
+            if (isAppleMobileBrowser) {
+                const message = !appleLocalStorageAvailable()
+                    ? "Safari 저장소를 사용할 수 없습니다."
+                    : appleAuthWasSignedIn()
+                        ? "이전 로그인 상태를 복원하지 못했습니다."
+                        : "Google 로그인이 필요합니다.";
+                setAuthMessage(message + " (" + APPLE_AUTH_BUILD + ")");
+            } else {
+                setAuthMessage("");
+            }
             return;
         }
 
