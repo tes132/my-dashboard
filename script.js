@@ -1269,7 +1269,7 @@ async function activateSignedInUser(user) {
 
     stopCalendarSync();
     newScheduleButton.disabled = true;
-    scheduleNotice.textContent = "서버 일정 확인 중…";
+    displayScheduleNotice("서버 일정 확인 중…");
     currentFirebaseUser = user;
     cloudSyncReady = false;
     cloudHydrating = true;
@@ -6387,11 +6387,30 @@ function sessionValid(s) {
         currentFirebaseUser?.uid === s.uid;
 }
 
+function displayScheduleNotice(message) {
+    scheduleNotice.parentElement.style.display = message ? "" : "none";
+    scheduleSaveNotice.style.display = message ? "" : "none";
+    scheduleNotice.textContent = message;
+    scheduleSaveNotice.textContent = message;
+}
+
 function scheduleStatus(s, message, problem = false) {
     if (!sessionValid(s)) return;
-    scheduleNotice.textContent = message;
+    clearTimeout(s.noticeTimer);
     scheduleNotice.dataset.problem = String(problem);
-    scheduleSaveNotice.textContent = message;
+    const idle = !problem && s.ready && !s.busy && !s.pending;
+    const confirmed = !!s.confirmation && message === s.confirmation;
+    const brief = idle && (confirmed || message === "재시도 기록을 지웠어요.");
+    if (!confirmed) s.confirmation = "";
+    displayScheduleNotice(message);
+    if (brief) {
+        const remaining = confirmed ? Math.max(0, s.noticeUntil - Date.now()) : 3000;
+        s.noticeTimer = setTimeout(() => {
+            if (!sessionValid(s) || s.busy || s.pending || !s.ready) return;
+            s.confirmation = "";
+            displayScheduleNotice("");
+        }, remaining);
+    }
     scheduleRetry.hidden = !s.pending || s.busy;
     scheduleDiscard.hidden = !s.pending || s.busy;
     scheduleReconnect.hidden = s.ready || s.busy;
@@ -6411,6 +6430,7 @@ function scheduleStatus(s, message, problem = false) {
 function stopCalendarSync() {
     const old = calendarSession;
     calendarSession = null;
+    clearTimeout(old?.noticeTimer);
     old?.unsubscribe?.();
     if (old) {
         scheduleEditor.style.display = "none";
@@ -6479,7 +6499,7 @@ function receiveSchedules(s, snap) {
         }
         if (!s.busy) scheduleStatus(s, s.pending ?
             "미확인 변경이 있어요. 재시도하면 서버와 먼저 대조해요." :
-            s.confirmation || "일정 동기화 완료", !!s.pending);
+            s.confirmation || "", !!s.pending);
     } catch (e) {
         s.ready = false;
         scheduleStatus(s, "동기화 중단 · " + calendarError(e), true);
@@ -6508,7 +6528,7 @@ function startCalendarSync(user) {
         ready:false, busy:false
     };
     newScheduleButton.disabled = true;
-    scheduleNotice.textContent = "서버 일정 확인 중…";
+    displayScheduleNotice("서버 일정 확인 중…");
     scheduleList.replaceChildren();
     scheduleArcs.replaceChildren();
     schedules = [];
@@ -6625,6 +6645,7 @@ async function flushSchedule(s) {
         selectedScheduleTodoIds = [];
         s.confirmedId = id;
         s.confirmedValue = scheduleComparable(op.after);
+        s.noticeUntil = Date.now() + 3000;
         s.confirmation = name + (op.after ? " · 서버 저장 완료" : " · 서버 삭제 완료");
         readPendingSchedule(s);
         showSchedules();
