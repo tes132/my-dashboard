@@ -1973,10 +1973,36 @@ function initializeScheduleRepeatDays(
 }
 
 
+const schedulePeriod = getElement("schedulePeriod");
+const scheduleFrom = getElement("scheduleFrom");
+const scheduleUntil = getElement("scheduleUntil");
+let scheduleEditorDate = "";
+let scheduleDay = getTodayString();
+let lastScheduleMinute = "";
+
+function scheduleViewDate() {
+    return todoFilter === "today" ? getTodayString() : selectedDate;
+}
+
+function updateSchedulePeriod() {
+    schedulePeriod.hidden = scheduleRepeat.value === "none";
+    scheduleUntil.min = scheduleFrom.value;
+}
+
+function prepareSchedulePeriod(item) {
+    scheduleEditorDate = scheduleViewDate();
+    scheduleFrom.value = item?.date || scheduleEditorDate;
+    scheduleUntil.value = item?.repeatUntil || "";
+    updateSchedulePeriod();
+}
+
+scheduleFrom.addEventListener("change", updateSchedulePeriod);
+
 if (scheduleRepeat) {
     scheduleRepeat.addEventListener(
         "change",
         function () {
+            updateSchedulePeriod();
             if (scheduleRepeat.value === "weekly") {
                 const currentDays =
                     getSelectedScheduleRepeatDays();
@@ -1986,9 +2012,7 @@ if (scheduleRepeat) {
                         ? currentDays
                         : [
                             getScheduleWeekdayFromDate(
-                                editingSchedule
-                                    ? editingSchedule.date
-                                    : selectedDate
+                                scheduleFrom.value || scheduleEditorDate
                             )
                         ]
                 );
@@ -6102,7 +6126,7 @@ function showScheduleTodoSelector() {
                     if (
                         !todoAppearsOnDate(
                             todo,
-                            selectedDate
+                            scheduleEditorDate || scheduleViewDate()
                         )
                     ) {
                         return;
@@ -6343,8 +6367,8 @@ function isScheduleForDate(
 
 
     if (
-        targetDate <
-        schedule.date
+        targetDate < schedule.date ||
+        (schedule.repeatUntil && targetDate > schedule.repeatUntil)
     ) {
 
         return false;
@@ -6401,6 +6425,37 @@ function isScheduleForDate(
 }
 
 
+// 이전 버전에서 자정 대신 사용한 23:59만 보정한다. 원본 데이터는 유지한다.
+function scheduleEndValue(item, day) {
+    if (item.endTime !== "23:59" || item.exactEnd) return item.endTime;
+    const lastMinuteTaken = schedules.some(other =>
+        other.startTime === "23:59" && isScheduleForDate(other, day)
+    );
+    return lastMinuteTaken ? "23:59" : "00:00";
+}
+
+function updateCurrentSchedules(now, force = false) {
+    const day = getDateString(now);
+    const minute = now.getHours() * 60 + now.getMinutes();
+    const key = day + "/" + minute;
+    if (!force && key === lastScheduleMinute) return;
+    lastScheduleMinute = key;
+    if (scheduleDay !== day) {
+        scheduleDay = day;
+        if (!force) {
+            showSchedules();
+            return;
+        }
+    }
+    const isToday = scheduleViewDate() === day;
+    scheduleList.querySelectorAll(".schedule-card").forEach(card => {
+        const active = isToday && minute >= Number(card.dataset.start) && minute < Number(card.dataset.end);
+        card.classList.toggle("is-current", active);
+        if (active) card.setAttribute("aria-current", "time");
+        else card.removeAttribute("aria-current");
+    });
+}
+
 function showSchedules() {
 
     if (!scheduleList) {
@@ -6413,6 +6468,9 @@ function showSchedules() {
     );
 
 
+    const viewDate = scheduleViewDate();
+    const heading = getElement("scheduleDateTitle");
+    if (heading) heading.textContent = viewDate === getTodayString() ? "오늘 일정" : viewDate + " 일정";
     const visibleSchedules =
         schedules
             .filter(
@@ -6420,7 +6478,7 @@ function showSchedules() {
 
                     return isScheduleForDate(
                         schedule,
-                        selectedDate
+                        viewDate
                     );
 
                 }
@@ -6462,11 +6520,16 @@ function showSchedules() {
                 );
 
 
+            const endValue = scheduleEndValue(schedule, viewDate);
+            card.dataset.start = String(timeToMinutes(schedule.startTime));
+            card.dataset.end = String(endValue === "00:00" ? 1440 : timeToMinutes(endValue));
+            title.appendChild(createElement("span", "schedule-now", "진행 중"));
+
             const time =
                 createElement(
                     "div",
                     "schedule-card-time",
-                    `${schedule.startTime || ""} ~ ${schedule.endTime || ""}`
+                    `${schedule.startTime || ""} ~ ${endValue === "00:00" ? "24:00" : endValue || ""}`
                 );
 
 
@@ -6496,7 +6559,7 @@ function showSchedules() {
             const linkedTodos =
                 getTodosForSchedule(
                     schedule.id,
-                    selectedDate
+                    viewDate
                 );
 
 
@@ -6517,7 +6580,7 @@ function showSchedules() {
                         const completed =
                             isTodoCompletedOnDate(
                                 data.todo,
-                                selectedDate
+                                viewDate
                             );
 
 
@@ -6579,7 +6642,8 @@ function showSchedules() {
     );
 
 
-    drawScheduleArcs();
+    drawScheduleArcs(visibleSchedules, viewDate);
+    updateCurrentSchedules(new Date(), true);
 }
 
 
@@ -6625,9 +6689,10 @@ function openNewScheduleEditor() {
         scheduleRepeat.value = "none";
     }
 
+    prepareSchedulePeriod(null);
     initializeScheduleRepeatDays(
         [],
-        selectedDate
+        scheduleEditorDate
     );
 
 
@@ -6723,7 +6788,7 @@ function editSchedule(
 
     if (scheduleEnd) {
         scheduleEnd.value =
-            schedule.endTime || "10:00";
+            scheduleEndValue(schedule, scheduleViewDate()) || "10:00";
     }
 
     scheduleColor.value =
@@ -6738,6 +6803,7 @@ function editSchedule(
             schedule.repeat || "none";
     }
 
+    prepareSchedulePeriod(schedule);
     initializeScheduleRepeatDays(
         schedule.repeatDays,
         schedule.date
@@ -6789,17 +6855,38 @@ if (saveScheduleButton) {
             }
 
 
-            if (
-                start >= end
-            ) {
-
-                alert(
-                    "종료 시간은 시작 시간보다 늦어야 합니다."
-                );
-
+            if (end !== "00:00" && start >= end) {
+                alert("종료 시간은 시작보다 늦거나 자정(00:00)이어야 합니다.");
                 return;
             }
 
+            const repeating = scheduleRepeat.value !== "none";
+            const from = repeating ? scheduleFrom.value : (editingSchedule?.date || scheduleEditorDate);
+            const until = repeating ? scheduleUntil.value : "";
+            if (repeating && (!from || !scheduleFrom.validity.valid)) {
+                alert("반복 시작일을 확인해주세요.");
+                scheduleFrom.focus();
+                return;
+            }
+            if (repeating && (!scheduleUntil.validity.valid || (until && until < from))) {
+                alert("종료일은 반복 시작일과 같거나 늦어야 합니다.");
+                scheduleUntil.focus();
+                return;
+            }
+            const weekdays = scheduleRepeat.value === "weekly" ? getSelectedScheduleRepeatDays() : [];
+            if (scheduleRepeat.value === "weekly") {
+                if (!weekdays.length) {
+                    alert("반복할 요일을 선택해주세요.");
+                    return;
+                }
+                const first = new Date(from + "T12:00:00");
+                const offset = Math.min(...weekdays.map(day => (day - first.getDay() + 7) % 7));
+                first.setDate(first.getDate() + offset);
+                if (until && getDateString(first) > until) {
+                    alert("반복 기간 안에 선택한 요일이 없습니다.");
+                    return;
+                }
+            }
 
             const scheduleData = {
 
@@ -6809,10 +6896,9 @@ if (saveScheduleButton) {
                 title:
                     title,
 
-                date:
-                    editingSchedule === null
-                        ? selectedDate
-                        : editingSchedule.date,
+                date: from,
+                repeatUntil: until,
+                exactEnd: true,
 
                 startTime:
                     start,
@@ -6829,10 +6915,7 @@ if (saveScheduleButton) {
                 repeat:
                     scheduleRepeat.value,
 
-                repeatDays:
-                    scheduleRepeat.value === "weekly"
-                        ? getSelectedScheduleRepeatDays()
-                        : [],
+                repeatDays: weekdays,
 
                 todoIds:
                     [...selectedScheduleTodoIds]
@@ -7135,7 +7218,13 @@ function createClockTicks() {
 }
 
 
+document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) updateScheduleClock();
+});
+window.addEventListener("pageshow", updateScheduleClock);
+
 function updateScheduleClock() {
+    updateCurrentSchedules(new Date());
 
     if (!hourHand) {
         return;
@@ -7165,175 +7254,33 @@ function updateScheduleClock() {
 // 27. 일정 Arc
 // ============================================================
 
-function drawScheduleArcs() {
-
-    if (!scheduleArcs) {
-        return;
-    }
-
-
-    clearElement(
-        scheduleArcs
-    );
-
-
-    const todaySchedules =
-        schedules.filter(
-            function (schedule) {
-
-                return isScheduleForDate(
-                    schedule,
-                    selectedDate
-                );
-
-            }
-        );
-
-
-    todaySchedules.forEach(
-        function (schedule) {
-
-            const start =
-                timeToMinutes(
-                    schedule.startTime
-                );
-
-
-            const end =
-                timeToMinutes(
-                    schedule.endTime
-                );
-
-
-            const startAngle =
-                (start / 1440) *
-                360;
-
-
-            const endAngle =
-                (end / 1440) *
-                360;
-
-
-            const svg =
-                document.createElementNS(
-                    "http://www.w3.org/2000/svg",
-                    "svg"
-                );
-
-
-            svg.setAttribute(
-                "viewBox",
-                "0 0 380 380"
-            );
-
-
-            svg.classList.add(
-                "schedule-arc"
-            );
-
-
-            const center = 190;
-            const radius = 150;
-
-
-            function polarToCartesian(
-                angle
-            ) {
-
-                const rad =
-                    (angle - 90) *
-                    Math.PI /
-                    180;
-
-
-                return {
-
-                    x:
-                        center +
-                        radius *
-                        Math.cos(rad),
-
-                    y:
-                        center +
-                        radius *
-                        Math.sin(rad)
-
-                };
-
-            }
-
-
-            const startPoint =
-                polarToCartesian(
-                    startAngle
-                );
-
-
-            const endPoint =
-                polarToCartesian(
-                    endAngle
-                );
-
-
-            const arcSize =
-                endAngle -
-                startAngle;
-
-
-            const largeArcFlag =
-                arcSize <= 180
-                    ? "0"
-                    : "1";
-
-
-            const path =
-                document.createElementNS(
-                    "http://www.w3.org/2000/svg",
-                    "path"
-                );
-
-
-            const pathData = `
-                M ${center} ${center}
-                L ${startPoint.x} ${startPoint.y}
-                A ${radius} ${radius}
-                  0 ${largeArcFlag} 1
-                  ${endPoint.x} ${endPoint.y}
-                Z
-            `;
-
-
-            path.setAttribute(
-                "d",
-                pathData
-            );
-
-
-            path.setAttribute(
-                "fill",
-                schedule.color ||
-                "#4a90e2"
-            );
-
-
-            path.setAttribute(
-                "fill-opacity",
-                "0.25"
-            );
-
-
-            svg.appendChild(
-                path
-            );
-
-
-            scheduleArcs.appendChild(
-                svg
-            );
-
+// 인접한 구간을 하나의 그라데이션으로 그려 자정의 SVG 경계 틈을 없앤다.
+// 겹치는 일정만 별도 레이어로 분리해 기존 반투명 표시를 유지한다.
+function drawScheduleArcs(items, viewDate) {
+    if (!scheduleArcs) return;
+    clearElement(scheduleArcs);
+    const layers = [];
+    for (const item of items) {
+        const start = timeToMinutes(item.startTime);
+        const value = scheduleEndValue(item, viewDate);
+        const end = value === "00:00" ? 1440 : timeToMinutes(value);
+        if (!(start >= 0 && start < end && end <= 1440)) continue;
+        let layer = layers.find(entry => entry.end <= start);
+        if (!layer) {
+            layer = { end: 0, stops: [] };
+            layers.push(layer);
         }
-    );
+        if (layer.end < start) layer.stops.push(`transparent ${layer.end / 4}deg ${start / 4}deg`);
+        const color = CSS.supports("color", item.color) ? item.color : "#4a90e2";
+        layer.stops.push(`${color} ${start / 4}deg`, `${color} ${end / 4}deg`);
+        layer.end = end;
+    }
+    for (const layer of layers) {
+        if (layer.end < 1440) layer.stops.push(`transparent ${layer.end / 4}deg 360deg`);
+        const dial = createElement("div", "schedule-dial");
+        dial.style.backgroundImage = "conic-gradient(" + layer.stops.join(", ") + ")";
+        scheduleArcs.appendChild(dial);
+    }
 }
 
 

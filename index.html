@@ -324,12 +324,14 @@
                             <label for="scheduleEnd">종료</label>
 
                             <div class="schedule-time-input-wrap">
-                                <input type="time" id="scheduleEnd">
+                                <input type="time" id="scheduleEnd" aria-describedby="scheduleMidnightHint">
                             </div>
                         </div>
 
                     </div>
 
+
+                    <small id="scheduleMidnightHint">자정까지 이어지는 일정은 종료를 00:00으로 설정하세요.</small>
 
                     <!-- 반복 -->
                     <div class="schedule-repeat">
@@ -349,6 +351,19 @@
                             <button type="button" class="schedule-repeat-day" data-day="5">금</button>
                             <button type="button" class="schedule-repeat-day" data-day="6">토</button>
                             <button type="button" class="schedule-repeat-day" data-day="0">일</button>
+                        </div>
+                        <div id="schedulePeriod" hidden>
+                            <div class="schedule-period-fields">
+                                <div class="schedule-field">
+                                    <label for="scheduleFrom">반복 시작일</label>
+                                    <input type="date" id="scheduleFrom" max="9999-12-31">
+                                </div>
+                                <div class="schedule-field">
+                                    <label for="scheduleUntil">종료일 (선택)</label>
+                                    <input type="date" id="scheduleUntil" max="9999-12-31" aria-describedby="schedulePeriodHint">
+                                </div>
+                            </div>
+                            <small id="schedulePeriodHint">종료일까지 반복해요. 비워 두면 계속 반복해요.</small>
                         </div>
                     </div>
 
@@ -759,3 +774,5 @@
 
 
     <script type="module" src="script.js"></script>
+</body>
+</html>
