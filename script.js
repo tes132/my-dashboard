@@ -13,7 +13,7 @@ import {
     signOut
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
 import {
-    getFirestore,
+    getFirestore, runTransaction, onSnapshot,
     doc,
     getDoc,
     setDoc,
@@ -261,6 +261,24 @@ async function saveCloudData(key, data, force = false) {
     }
 
     const userAtStart = currentFirebaseUser;
+    // 첫 이관이라도 다른 기기가 먼저 만든 일정 문서는 덮어쓰지 않는다.
+    if (key === "schedules") {
+        if (!force || !Array.isArray(data)) return false;
+        const owner = localStorage.getItem("dashboard.scheduleCacheOwner");
+        if (owner && owner !== userAtStart.uid) return true;
+        try {
+            const ref = doc(db,"users",userAtStart.uid,"data","schedules");
+            await runTransaction(db, async tx => {
+                const snap = await tx.get(ref);
+                if (auth.currentUser?.uid !== userAtStart.uid) throw new Error("계정 변경");
+                if (!snap.exists()) tx.set(ref,{value:data,updatedAt:serverTimestamp()});
+            });
+            return true;
+        } catch (error) {
+            console.error("일정 첫 이관 실패",error);
+            return false;
+        }
+    }
 
     try {
         await setDoc(
@@ -480,6 +498,7 @@ async function loadCloudDataOrMigrate(user) {
     // --------------------------------------------------------
     if (cloudExists) {
         results.forEach(function (item) {
+            if (item.key === "schedules") return; // 일정은 전용 리스너에서 처리
             const result = item.result;
 
             if (!result || !result.ok) {
@@ -541,7 +560,7 @@ function refreshDashboardAfterCloudLoad() {
     categories = loadFromStorage("categories", []);
     projects = loadFromStorage("projects", []);
     memos = loadFromStorage("memos", []);
-    schedules = loadFromStorage("schedules", []);
+    // 일정은 계정별 서버 스냅샷이 도착할 때 갱신한다.
     dDays = loadFromStorage("dDays", []);
     studyRecords = loadFromStorage("studyRecords", []);
     dailyStudyGoal =
@@ -1248,6 +1267,9 @@ async function activateSignedInUser(user) {
         return;
     }
 
+    stopCalendarSync();
+    newScheduleButton.disabled = true;
+    scheduleNotice.textContent = "서버 일정 확인 중…";
     currentFirebaseUser = user;
     cloudSyncReady = false;
     cloudHydrating = true;
@@ -1301,6 +1323,7 @@ async function activateSignedInUser(user) {
             cloudHydrating = false;
             cloudSyncReady = result.status !== "read-failed" || result.hasCloudData;
 
+            startCalendarSync(user);
             syncTodoPushRegistrationAfterLogin();
 
             if (result.status === "read-failed") {
@@ -1327,6 +1350,7 @@ async function activateSignedInUser(user) {
 
             cloudHydrating = false;
             cloudSyncReady = false;
+            startCalendarSync(user);
 
             try {
                 // 클라우드 실패 시에도 이미 열린 대시보드는 유지한다.
@@ -1360,6 +1384,7 @@ onAuthStateChanged(
     auth,
     async function (user) {
         if (!user) {
+            stopCalendarSync();
             authOperationId += 1;
             currentFirebaseUser = null;
             cloudSyncReady = false;
@@ -1397,6 +1422,7 @@ onAuthStateChanged(
             "Firebase 인증 상태 감시 실패:",
             error
         );
+        stopCalendarSync();
 
         currentFirebaseUser = null;
         cloudSyncReady = false;
@@ -2560,7 +2586,6 @@ function normalizeData() {
     // --------------------
 
     saveCategories();
-    saveSchedules();
     saveProjects();
     saveMemos();
     saveDDays();
@@ -2589,7 +2614,7 @@ function saveData(key, data) {
 function saveCategories() { saveData(STORAGE_KEYS.categories, categories); }
 function saveProjects() { saveData(STORAGE_KEYS.projects, projects); }
 function saveMemos() { saveData(STORAGE_KEYS.memos, memos); }
-function saveSchedules() { saveData(STORAGE_KEYS.schedules, schedules); }
+
 function saveDDays() { saveData(STORAGE_KEYS.dDays, dDays); }
 function saveStudyRecords() { saveData(STORAGE_KEYS.studyRecords, studyRecords); }
 
@@ -3635,20 +3660,25 @@ function createTodoItem(
             const confirmed = confirm(`"${todo.text}" 할 일을 삭제할까요?`);
             if (!confirmed) return;
 
-            schedules.forEach(function (schedule) {
-                if (Array.isArray(schedule.todoIds)) {
-                    schedule.todoIds = schedule.todoIds.filter(function (id) {
-                        return id !== todo.id;
-                    });
-                }
-            });
-
+            // 연결 해제도 최신 서버 목록에서 해당 Todo ID만 제거한다.
+            const linkedSession = calendarSession;
+            const linkedTodoId = todo.id;
+            const needsCleanup = schedules.some(row => row.todoIds?.includes(linkedTodoId));
             category.todos = category.todos.filter(function (currentTodo) {
                 return currentTodo !== todo;
             });
 
             saveCategories();
-            saveSchedules();
+            if (needsCleanup && sessionValid(linkedSession)) {
+                runTransaction(db, async tx => {
+                    const rows = calendarRows(await tx.get(linkedSession.ref));
+                    if (!sessionValid(linkedSession)) throw new Error("계정 변경");
+                    for (const row of rows) {
+                        if (Array.isArray(row.todoIds)) row.todoIds = row.todoIds.filter(id => id !== linkedTodoId);
+                    }
+                    tx.set(linkedSession.ref,{value:rows,updatedAt:serverTimestamp()},{merge:true});
+                }).catch(e => scheduleStatus(linkedSession,"Todo 연결 해제 오류 · " + calendarError(e),true));
+            }
             showTodos();
             showSchedules();
             renderCalendar();
@@ -6308,7 +6338,7 @@ function getTodosForSchedule(
 
                     if (
                         (
-                            linkedByTodo ||
+                            (linkedByTodo && !schedule?.linksExplicit) ||
                             linkedBySchedule
                         ) &&
                         todoAppearsOnDate(
@@ -6343,6 +6373,290 @@ function getTodosForSchedule(
 // ============================================================
 // 21. 일정
 // ============================================================
+
+// 일정은 일반 배열 저장 경로에서 분리한다. 서버 확인 전에는 성공으로 표시하지 않는다.
+let calendarSession = null;
+const scheduleNotice = getElement("scheduleSyncStatus");
+const scheduleRetry = getElement("scheduleSyncRetry");
+const scheduleDiscard = getElement("scheduleSyncDiscard");
+const scheduleReconnect = getElement("scheduleReconnect");
+const scheduleSaveNotice = getElement("scheduleSaveStatus");
+
+function sessionValid(s) {
+    return !!s && s === calendarSession && auth.currentUser?.uid === s.uid &&
+        currentFirebaseUser?.uid === s.uid;
+}
+
+function scheduleStatus(s, message, problem = false) {
+    if (!sessionValid(s)) return;
+    scheduleNotice.textContent = message;
+    scheduleNotice.dataset.problem = String(problem);
+    scheduleSaveNotice.textContent = message;
+    scheduleRetry.hidden = !s.pending || s.busy;
+    scheduleDiscard.hidden = !s.pending || s.busy;
+    scheduleReconnect.hidden = s.ready || s.busy;
+    newScheduleButton.disabled = saveScheduleButton.disabled = !!s.pending || s.busy || !s.ready;
+    cancelScheduleButton.disabled = s.busy;
+    scheduleEditor.inert = s.busy;
+    if (s.pending && !s.busy) {
+        scheduleSaveNotice.textContent += " · 일정 목록 위에서 재시도하거나 대기 기록을 지울 수 있어요.";
+    }
+    if (s.pending && !s.busy) {
+        const op = s.pending.op;
+        const item = op.after || op.before;
+        scheduleNotice.textContent += " · " + (op.after ? "저장" : "삭제") + " 대기 “" + item.title + "” " + item.date;
+    }
+}
+
+function stopCalendarSync() {
+    const old = calendarSession;
+    calendarSession = null;
+    old?.unsubscribe?.();
+    if (old) {
+        scheduleEditor.style.display = "none";
+        scheduleEditor.inert = false;
+        editingSchedule = null;
+        editingScheduleId = null;
+        selectedScheduleTodoIds = [];
+    }
+}
+
+function calendarError(e) {
+    return e.code || e.message || "unknown";
+}
+
+function calendarRows(snapshot) {
+    if (!snapshot.exists()) return [];
+    const rows = snapshot.data().value;
+    if (!Array.isArray(rows) || rows.some(x => !x || typeof x !== "object" || Array.isArray(x))) {
+        throw new Error("일정 문서 형식 확인 필요");
+    }
+    return rows;
+}
+
+function scheduleComparable(item) {
+    if (!item) return null;
+    const x = {...item};
+    x.repeat ||= "none";
+    x.repeatDays = Array.isArray(x.repeatDays) ? x.repeatDays.map(Number) :
+        x.repeat === "weekly" ? [getScheduleWeekdayFromDate(x.date)] : [];
+    x.todoIds ||= [];
+    x.color ||= "#4a90e2";
+    x.description ||= "";
+    return JSON.stringify(Object.keys(x).sort().map(k => [k,x[k]]));
+}
+
+function receiveSchedules(s, snap) {
+    if (!sessionValid(s) || snap.metadata.hasPendingWrites) return;
+    if (snap.metadata.fromCache) {
+        s.ready = false;
+        if (!s.busy) scheduleStatus(s, "서버 재연결 대기 중 · 최신 일정 확인 전", true);
+        return;
+    }
+    try {
+        const rows = calendarRows(snap);
+        const ids = new Set(rows.map(row => row.id));
+        if (ids.size !== rows.length || rows.some(row => !row.id)) {
+            throw new Error("일정 ID 누락 또는 중복 · 원본 유지");
+        }
+        const cached = localStorage.getItem("schedules");
+        const fresh = JSON.stringify(rows);
+        if (cached && cached !== "[]" && cached !== fresh && !s.received && !s.backedUp) {
+            localStorage.setItem("dashboard.scheduleBackup." + createId("copy"), cached);
+            s.backedUp = true;
+        }
+        if (cached !== fresh) localStorage.setItem("schedules", fresh);
+        localStorage.setItem("dashboard.scheduleCacheOwner", s.uid);
+        const changed = !s.ready || JSON.stringify(schedules) !== fresh;
+        schedules = rows;
+        s.ready = true;
+        s.received = true;
+        if (changed) {
+            if (!s.confirmedId || scheduleComparable(rows.find(x => x.id === s.confirmedId)) !== s.confirmedValue) {
+                s.confirmation = "";
+            }
+            showSchedules();
+        }
+        if (!s.busy) scheduleStatus(s, s.pending ?
+            "미확인 변경이 있어요. 재시도하면 서버와 먼저 대조해요." :
+            s.confirmation || "일정 동기화 완료", !!s.pending);
+    } catch (e) {
+        s.ready = false;
+        scheduleStatus(s, "동기화 중단 · " + calendarError(e), true);
+    }
+}
+
+function listenSchedules(s) {
+    if (!sessionValid(s)) return;
+    s.unsubscribe?.();
+    s.ready = false;
+    scheduleStatus(s, "서버 일정 확인 중…");
+    s.unsubscribe = onSnapshot(s.ref, {includeMetadataChanges:true},
+        snap => receiveSchedules(s, snap),
+        e => {
+            s.ready = false;
+            scheduleStatus(s, "일정 읽기 실패 · " + calendarError(e), true);
+        });
+}
+
+function startCalendarSync(user) {
+    stopCalendarSync();
+    const uid = user.uid;
+    const s = calendarSession = {
+        uid, ref: doc(db,"users",uid,"data","schedules"),
+        prefix: "dashboard.pendingSchedule.v1." + uid + ".",
+        ready:false, busy:false
+    };
+    newScheduleButton.disabled = true;
+    scheduleNotice.textContent = "서버 일정 확인 중…";
+    scheduleList.replaceChildren();
+    scheduleArcs.replaceChildren();
+    schedules = [];
+    try {
+        readPendingSchedule(s);
+        listenSchedules(s);
+    } catch (e) {
+        scheduleStatus(s, "임시 기록 확인 실패 · " + calendarError(e), true);
+    }
+}
+
+function readPendingSchedule(s) {
+    s.pending = null;
+    for (let i=0; i<localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(s.prefix)) {
+            s.pending = { key, op:JSON.parse(localStorage.getItem(key)) };
+            break;
+        }
+    }
+}
+
+function scheduleConflict() {
+    throw new Error("같은 일정이 다른 곳에서 변경됐어요. 최신 내용을 확인하고 다시 편집해주세요.");
+}
+
+// 트랜잭션 재실행 시 매번 최신 배열을 읽는다. 콜백 내부에서는 UI를 갱신하지 않는다.
+async function commitSchedule(s, op) {
+    return runTransaction(db, async tx => {
+        if (!sessionValid(s)) throw new Error("로그인 계정 변경");
+        const rows = calendarRows(await tx.get(s.ref));
+        const id = op.before?.id ?? op.after?.id;
+        if (!id || (op.after && op.after.id !== id)) throw new Error("일정 ID 확인 필요");
+        const matches = rows.filter(row => row.id === id);
+        if (matches.length > 1) scheduleConflict();
+        const previous = matches[0] || null;
+        if (scheduleComparable(previous) === scheduleComparable(op.after)) return;
+        if (scheduleComparable(previous) !== scheduleComparable(op.before)) scheduleConflict();
+        const next = !op.after ? rows.filter(row => row.id !== id) :
+            previous ? rows.map(row => row.id === id ? {...row,...op.after} : row) :
+                [...rows,op.after];
+        const oldLinks = op.links || [];
+        const links = op.after?.todoIds || [];
+        if (oldLinks.some(k => !links.includes(k)) || links.some(k => !oldLinks.includes(k))) {
+            const ref = doc(db,"users",s.uid,"data","categories");
+            const cats = calendarRows(await tx.get(ref));
+            let changed = false;
+            for (const c of cats) for (const todo of c.todos || []) {
+                if (links.includes(todo.id) && !oldLinks.includes(todo.id)) {
+                    todo.scheduleId = id;
+                    changed = true;
+                } else if (todo.scheduleId === id && !links.includes(todo.id)) {
+                    todo.scheduleId = null;
+                    changed = true;
+                }
+            }
+            if (changed) tx.set(ref,{value:cats,updatedAt:serverTimestamp()},{merge:true});
+        }
+        if (!sessionValid(s)) throw new Error("로그인 계정 변경");
+        tx.set(s.ref,{value:next,updatedAt:serverTimestamp()},{merge:true});
+    });
+}
+
+function scheduleLinks(item) {
+    const links = new Set(item?.todoIds || []);
+    if (item && !item.linksExplicit) for (const c of categories) for (const t of c.todos) {
+        if (t.scheduleId === item.id) links.add(t.id);
+    }
+    return [...links];
+}
+
+async function submitSchedule(before, after) {
+    const s = calendarSession;
+    if (!sessionValid(s) || !s.ready || s.busy || s.pending) return;
+    const key = s.prefix + createId("change");
+    const op = {before,after,links:scheduleLinks(before)};
+    try {
+        localStorage.setItem(key,JSON.stringify(op));
+    } catch (e) {
+        scheduleStatus(s, "임시 저장 실패 · 입력을 유지했어요. " + calendarError(e), true);
+        return;
+    }
+    s.pending = {key,op};
+    await flushSchedule(s);
+}
+
+async function flushSchedule(s) {
+    if (!sessionValid(s) || !s.pending || s.busy) return;
+    if (!localStorage.getItem(s.pending.key)) {
+        readPendingSchedule(s);
+        scheduleStatus(s, "다른 탭에서 처리한 기록이에요. 최신 일정을 확인해주세요.");
+        return;
+    }
+    const {key,op} = s.pending;
+    const name = (op.after || op.before).title;
+    s.busy = true;
+    s.confirmation = "";
+    scheduleStatus(s, name + " · 서버 저장 중…");
+    let committed = false;
+    try {
+        await commitSchedule(s,op);
+        if (!sessionValid(s)) return;
+        committed = true;
+        localStorage.removeItem(key);
+        s.pending = null;
+        const id = (op.after || op.before).id;
+        for (const c of categories) for (const t of c.todos) {
+            if (op.after?.todoIds.includes(t.id)) t.scheduleId = id;
+            else if (t.scheduleId === id) t.scheduleId = null;
+        }
+        scheduleEditor.style.display = "none";
+        editingSchedule = null;
+        editingScheduleId = null;
+        selectedScheduleTodoIds = [];
+        s.confirmedId = id;
+        s.confirmedValue = scheduleComparable(op.after);
+        s.confirmation = name + (op.after ? " · 서버 저장 완료" : " · 서버 삭제 완료");
+        readPendingSchedule(s);
+        showSchedules();
+        showTodos();
+        renderCalendar();
+        s.busy = false;
+        scheduleStatus(s,s.pending ? "다른 미확인 변경이 남아 있어요." : s.confirmation,!!s.pending);
+        if (!s.ready) listenSchedules(s);
+    } catch (e) {
+        if (!sessionValid(s)) return;
+        s.busy = false;
+        scheduleStatus(s, name + (committed ? " · 서버 반영 완료, 화면 갱신 오류 · " :
+            " · 서버 반영 미확인 · ") + calendarError(e),true);
+        console.error("일정 처리 오류",e);
+    }
+}
+
+scheduleReconnect.addEventListener("click", () => listenSchedules(calendarSession));
+scheduleRetry.addEventListener("click", () => flushSchedule(calendarSession));
+scheduleDiscard.addEventListener("click", () => {
+    const s = calendarSession;
+    if (!sessionValid(s) || s.busy || !s.pending) return;
+    const {key,op} = s.pending;
+    if (!confirm("‘" + (op.after || op.before).title + "’의 이 기기 재시도 기록만 지울까요? 서버 데이터는 변경되지 않습니다.")) return;
+    localStorage.removeItem(key);
+    readPendingSchedule(s);
+    scheduleStatus(s,s.pending ? "미확인 변경이 더 있어요." : "재시도 기록을 지웠어요.");
+});
+window.addEventListener("online", () => {
+    const s = calendarSession;
+    if (sessionValid(s) && !s.busy) listenSchedules(s);
+});
 
 function isScheduleForDate(
     schedule,
@@ -6457,6 +6771,11 @@ function updateCurrentSchedules(now, force = false) {
 }
 
 function showSchedules() {
+    if (!calendarSession?.ready && !calendarSession?.received) {
+        clearElement(scheduleList);
+        clearElement(scheduleArcs);
+        return;
+    }
 
     if (!scheduleList) {
         return;
@@ -6651,7 +6970,15 @@ function showSchedules() {
 // 22. 일정 새로 만들기
 // ============================================================
 
+function allowCalendarEdit() {
+    const s = calendarSession;
+    if (sessionValid(s) && s.ready && !s.busy && !s.pending) return true;
+    alert(scheduleNotice.textContent);
+    return false;
+}
+
 function openNewScheduleEditor() {
+    if (!allowCalendarEdit()) return;
 
     editingSchedule =
         null;
@@ -6725,8 +7052,8 @@ function editSchedule(
     schedule
 ) {
 
-    editingSchedule =
-        schedule;
+    if (!allowCalendarEdit()) return;
+    editingSchedule = JSON.parse(JSON.stringify(schedule));
 
 
     editingScheduleId =
@@ -6745,8 +7072,8 @@ function editSchedule(
             : [];
 
 
-    // 기존 Todo의 scheduleId도 확인
-    categories.forEach(
+    // 이전 형식의 일정만 Todo 역참조도 확인한다.
+    if (!schedule.linksExplicit) categories.forEach(
         function (category) {
 
             category.todos.forEach(
@@ -6899,6 +7226,7 @@ if (saveScheduleButton) {
                 date: from,
                 repeatUntil: until,
                 exactEnd: true,
+                linksExplicit: true,
 
                 startTime:
                     start,
@@ -6923,97 +7251,9 @@ if (saveScheduleButton) {
             };
 
 
-            // --------------------
-            // 새 일정
-            // --------------------
-
-            if (
-                editingSchedule === null
-            ) {
-
-                schedules.push(
-                    scheduleData
-                );
-
-            }
-
-            // --------------------
-            // 기존 일정
-            // --------------------
-
-            else {
-
-                Object.assign(
-                    editingSchedule,
-                    scheduleData
-                );
-
-            }
-
-
-            // =================================================
-            // Todo ↔ 일정 연결 동기화
-            // =================================================
-
-            categories.forEach(
-                function (category) {
-
-                    category.todos.forEach(
-                        function (todo) {
-
-                            if (
-                                selectedScheduleTodoIds.includes(
-                                    todo.id
-                                )
-                            ) {
-
-                                todo.scheduleId =
-                                    editingScheduleId;
-
-                            }
-
-                            else if (
-                                todo.scheduleId ===
-                                editingScheduleId
-                            ) {
-
-                                todo.scheduleId =
-                                    null;
-
-                            }
-
-                        }
-                    );
-
-                }
-            );
-
-
-            saveSchedules();
-            saveCategories();
-
-
-            scheduleEditor.style.display =
-                "none";
-
-
-            editingSchedule =
-                null;
-
-            editingScheduleId =
-                null;
-
-            selectedScheduleTodoIds =
-                [];
-
-
-            showSchedules();
-            showTodos();
-            renderCalendar();
-
+            submitSchedule(editingSchedule, editingSchedule ? {...editingSchedule,...scheduleData} : scheduleData);
         }
     );
-
 }
 
 
@@ -7031,31 +7271,7 @@ function deleteSchedule(schedule) {
 
     if (!confirmed) return;
 
-    const deletedId = schedule.id;
-
-    schedules = schedules.filter(function (item) {
-        return item.id !== deletedId;
-    });
-
-    categories.forEach(function (category) {
-        category.todos.forEach(function (todo) {
-            if (todo.scheduleId === deletedId) {
-                todo.scheduleId = null;
-            }
-        });
-    });
-
-    saveSchedules();
-    saveCategories();
-
-    selectedScheduleTodoIds = [];
-    scheduleEditor.style.display = "none";
-    editingSchedule = null;
-    editingScheduleId = null;
-
-    showSchedules();
-    showTodos();
-    renderCalendar();
+    if (allowCalendarEdit()) submitSchedule(schedule, null);
 }
 
 

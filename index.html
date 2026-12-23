@@ -291,13 +291,19 @@
                         오늘 일정
                     </h2>
 
-                    <button id="newScheduleButton">
+                    <button id="newScheduleButton" disabled>
                         + 일정 추가
                     </button>
 
                 </div>
 
 
+                <div class="schedule-sync">
+                    <span id="scheduleSyncStatus" role="status">서버 일정 확인 중…</span>
+                    <button id="scheduleSyncRetry" type="button" hidden>재시도</button>
+                    <button id="scheduleSyncDiscard" type="button" hidden>재시도 기록 지우기</button>
+                    <button id="scheduleReconnect" type="button" hidden>다시 연결</button>
+                </div>
                 <div id="scheduleList" class="schedule-list"></div>
 
 
@@ -392,6 +398,7 @@
                     <!-- 저장 / 취소
                              기능 유지를 위해 DOM에는 존재시키되
                             위 UI 구조에는 표시하지 않음 -->
+                    <div id="scheduleSaveStatus" role="status"></div>
                     <div class="schedule-editor-buttons">
                         <button id="saveScheduleButton" type="button">저장</button>
                         <button id="cancelScheduleButton" type="button">취소</button>

@@ -3424,3 +3424,16 @@ body:not(.auth-locked) #accountBar {
         grid-template-columns: 1fr;
     }
 }
+
+.schedule-sync, #scheduleSaveStatus {
+    font-size: 13px;
+    line-height: 1.5;
+    color: #41536c;
+    margin: 0 0 12px;
+    overflow-wrap: anywhere;
+}
+.schedule-sync { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.schedule-sync button { background: white; border: 1px solid #bdc9d8; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+.schedule-sync button[hidden] { display: none; }
+#scheduleSyncStatus[data-problem="true"] { color: #a43a16; font-weight: 600; }
+#newScheduleButton:disabled, #saveScheduleButton:disabled { opacity: .55; cursor: wait; }
